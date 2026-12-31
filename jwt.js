@@ -1,5 +1,9 @@
 const { SignJWT, jwtVerify } = require("jose-cjs");
 
+if (!process.env.JWT_SECRET) {
+  throw new Error("JWT_SECRET environment variable is required");
+}
+
 const secret = new TextEncoder().encode(process.env.JWT_SECRET);
 
 // Sign JWT token

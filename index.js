@@ -18,15 +18,21 @@ const frontendUrl = process.env.FRONTEND_URL || "http://localhost:3000";
 app.use(
   cors({
     origin: (origin, callback) => {
+      // Allow requests with no origin (like mobile apps, curl, server-to-server)
+      if (!origin) return callback(null, true);
+
+      // Whitelist trusted origins: localhost, local IP, frontendUrl, and Vercel production/preview domains
       if (
-        !origin ||
-        origin.startsWith("http://localhost") ||
-        origin.startsWith("http://127.0.0.1") ||
-        origin.includes("vercel.app")
+        origin.startsWith("http://localhost:") ||
+        origin.startsWith("http://127.0.0.1:") ||
+        origin === "http://localhost:3000" ||
+        origin === "http://localhost:5173" ||
+        origin === frontendUrl ||
+        origin.endsWith(".vercel.app")
       ) {
         return callback(null, true);
       }
-      return callback(null, true);
+      return callback(new Error("CORS policy violation: Origin not allowed"), false);
     },
     credentials: true,
   })
@@ -44,37 +50,88 @@ app.get("/", (req, res) => {
   });
 });
 
-// MongoDB Client
-const client = new MongoClient(uri, {
-  serverApi: {
-    version: ServerApiVersion.v1,
-    strict: true,
-    deprecationErrors: true,
-  },
-});
+// MongoDB Connection & Collections State
+let client = null;
+let db = null;
+let usersCollection = null;
+let classesCollection = null;
+let bookingsCollection = null;
+let favoritesCollection = null;
+let trainerApplicationsCollection = null;
+let forumPostsCollection = null;
+let notificationsCollection = null;
+let chatsCollection = null;
+let messagesCollection = null;
+let plansCollection = null;
+let dailyLogsCollection = null;
+let progressCollection = null;
+let reviewsCollection = null;
 
-async function run() {
+let connectPromise = null;
+
+async function connectDB() {
+  if (db) return db;
+  if (!connectPromise) {
+    if (!client) {
+      client = new MongoClient(uri, {
+        serverApi: {
+          version: ServerApiVersion.v1,
+          strict: true,
+          deprecationErrors: true,
+        },
+        connectTimeoutMS: 15000,
+        serverSelectionTimeoutMS: 15000,
+      });
+    }
+    connectPromise = client
+      .connect()
+      .then((c) => {
+        db = c.db(dbName);
+        usersCollection = db.collection("users");
+        classesCollection = db.collection("classes");
+        bookingsCollection = db.collection("bookings");
+        favoritesCollection = db.collection("favorites");
+        trainerApplicationsCollection = db.collection("trainer_applications");
+        forumPostsCollection = db.collection("forum_posts");
+        notificationsCollection = db.collection("notifications");
+        chatsCollection = db.collection("chats");
+        messagesCollection = db.collection("messages");
+        plansCollection = db.collection("plans");
+        dailyLogsCollection = db.collection("daily_logs");
+        progressCollection = db.collection("progress");
+        reviewsCollection = db.collection("reviews");
+        console.log(`Connected to MongoDB database: ${dbName}`);
+        return db;
+      })
+      .catch((err) => {
+        connectPromise = null;
+        console.error("MongoDB Connection Error:", err.message);
+        throw err;
+      });
+  }
+  return connectPromise;
+}
+
+// Background warm-up
+connectDB().catch(() => {});
+
+// Middleware: Ensure MongoDB is connected for API endpoints
+app.use(async (req, res, next) => {
+  if (req.path === "/" || req.path === "/health") {
+    return next();
+  }
   try {
-    await client.connect();
-    const db = client.db(dbName);
-
-    // Collections
-    const usersCollection = db.collection("users");
-    const classesCollection = db.collection("classes");
-    const bookingsCollection = db.collection("bookings");
-    const favoritesCollection = db.collection("favorites");
-    const trainerApplicationsCollection = db.collection("trainer_applications");
-    const forumPostsCollection = db.collection("forum_posts");
-    const notificationsCollection = db.collection("notifications");
-    const chatsCollection = db.collection("chats");
-    const messagesCollection = db.collection("messages");
-    const plansCollection = db.collection("plans");
-    const dailyLogsCollection = db.collection("daily_logs");
-    const progressCollection = db.collection("progress");
-    const reviewsCollection = db.collection("reviews");
-
-    console.log(`Connected to MongoDB database: ${dbName}`);
-
+    await connectDB();
+    next();
+  } catch (err) {
+    console.error("MongoDB Connection Middleware Error:", err.message);
+    return res.status(503).json({
+      error: "Database Connection Failed",
+      message: err.message,
+      hint: "Check MongoDB Atlas IP Whitelist (add 0.0.0.0/0 in Network Access) and credentials",
+    });
+  }
+});
     // Helper: Find user by email
     const getUserByEmail = async (email) => {
       if (!email) return null;
@@ -134,11 +191,13 @@ async function run() {
         // Upsert user in DB
         let user = await getUserByEmail(email);
         if (!user) {
+          // Security: Prevent privilege escalation; unauthenticated users cannot self-assign "admin"
+          const safeRole = role === "trainer" ? "trainer" : "user";
           const newUser = {
             name: name || "User",
             email,
             image: image || "",
-            role: role || "user",
+            role: safeRole,
             status: "active",
             createdAt: new Date(),
           };
@@ -374,9 +433,15 @@ async function run() {
 
         const query = { status: "Approved" };
 
-        // Search by class name using MongoDB $regex (Challenge Requirement 1)
-        if (search.trim()) {
-          query.name = { $regex: search.trim(), $options: "i" };
+        // Comprehensive search across class name, trainer name, category, and description
+        if (search && search.trim()) {
+          const s = search.trim();
+          query.$or = [
+            { name: { $regex: s, $options: "i" } },
+            { trainerName: { $regex: s, $options: "i" } },
+            { category: { $regex: s, $options: "i" } },
+            { description: { $regex: s, $options: "i" } },
+          ];
         }
 
         // Filter by category using MongoDB $in (Challenge Requirement 2)
@@ -1215,11 +1280,11 @@ async function run() {
        6. USER & TRAINER MANAGEMENT (Admin)
        ======================================================== */
 
-    // Get all registered users (Admin)
+    // Get all registered users (Admin) - Excludes password hashes
     app.get("/api/users", verifyToken, verifyAdmin, async (req, res) => {
       try {
         const users = await usersCollection
-          .find()
+          .find({}, { projection: { password: 0 } })
           .sort({ createdAt: -1 })
           .toArray();
         res.json(users);
@@ -1303,15 +1368,58 @@ async function run() {
       }
     });
 
-    // Get Active Trainers List
+    // Get Active Trainers List (Enriched with real specialties & classes count)
     app.get("/api/users/trainers", async (req, res) => {
       try {
         const trainers = await usersCollection
           .find({ role: "trainer" })
           .sort({ createdAt: -1 })
           .toArray();
-        res.json(trainers);
+
+        const classes = await classesCollection.find().toArray();
+        const apps = await trainerApplicationsCollection.find().toArray();
+
+        const enriched = trainers.map((t) => {
+          const tClasses = classes.filter((c) => c.trainerEmail === t.email);
+          const app = apps.find((a) => a.email === t.email);
+          const categories = [...new Set(tClasses.map((c) => c.category))];
+          const specialty =
+            t.specialty ||
+            app?.specialty ||
+            (categories.length > 0 ? categories.join(" & ") : "General Fitness & Conditioning");
+          return {
+            _id: t._id,
+            name: t.name,
+            email: t.email,
+            image:
+              t.image ||
+              `https://ui-avatars.com/api/?name=${encodeURIComponent(t.name)}&background=f97316&color=fff`,
+            role: "trainer",
+            specialty,
+            classesCount: tClasses.length,
+          };
+        });
+
+        // Also check if any trainer exists in classes but not in users list
+        const knownEmails = new Set(enriched.map((t) => t.email.toLowerCase()));
+        for (const c of classes) {
+          if (c.trainerEmail && !knownEmails.has(c.trainerEmail.toLowerCase())) {
+            knownEmails.add(c.trainerEmail.toLowerCase());
+            enriched.push({
+              _id: "class_tr_" + c.trainerEmail,
+              name: c.trainerName || "Trainer",
+              email: c.trainerEmail,
+              image: c.trainerImage || `https://ui-avatars.com/api/?name=${encodeURIComponent(c.trainerName || "Trainer")}&background=f97316&color=fff`,
+              role: "trainer",
+              specialty: c.category || "Fitness Coach",
+              classesCount: classes.filter((x) => x.trainerEmail === c.trainerEmail).length,
+            });
+          }
+        }
+
+        res.json(enriched);
       } catch (err) {
+        console.error("Fetch trainers error:", err);
         res.status(500).json({ message: "Failed to fetch trainers" });
       }
     });
@@ -1864,11 +1972,11 @@ async function run() {
        10. SEED SAMPLE DATA (Auto-populates if DB is empty)
        ======================================================== */
 
-    app.post("/api/seed", async (req, res) => {
+    app.post("/api/seed", verifyToken, verifyAdmin, async (req, res) => {
       try {
         const classCount = await classesCollection.countDocuments();
         if (classCount > 0) {
-          return res.json({ message: "Database already populated", count: classCount });
+          return res.status(400).json({ message: "Database already populated", count: classCount });
         }
 
         // Seed classes directly from MongoDB Atlas 'defaultValu' collection
@@ -1978,13 +2086,123 @@ async function run() {
 
 
     /* ========================================================
-       11. REAL-TIME 1-ON-1 CHAT API
+       11. REAL-TIME 1-ON-1 CHAT API (Role-Based Permissions)
        ======================================================== */
+    // Dynamic Chat Directory based on user's role
+    app.get("/api/chat/directory", verifyToken, async (req, res) => {
+      try {
+        const userEmail = (req.user.email || "").toLowerCase().trim();
+        const userRegex = new RegExp(`^${userEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+        const callerDb = await usersCollection.findOne({ email: userRegex });
+        const userRole = callerDb?.role || req.user.role || "user";
+
+        const allUsers = await usersCollection.find({}, { projection: { password: 0 } }).toArray();
+        const classes = await classesCollection.find().toArray();
+        const apps = await trainerApplicationsCollection.find().toArray();
+
+        const trainers = [];
+        const members = [];
+        const admins = [];
+
+        for (const u of allUsers) {
+          const uEmail = (u.email || "").toLowerCase().trim();
+          if (uEmail === userEmail) continue;
+
+          if (u.role === "admin") {
+            admins.push({
+              _id: u._id,
+              name: u.name || "Administrator",
+              email: u.email,
+              image: u.image || `https://ui-avatars.com/api/?name=${encodeURIComponent(u.name || "Admin")}&background=a855f7&color=fff`,
+              role: "admin",
+              title: "Platform Admin & Support",
+            });
+          } else if (u.role === "trainer") {
+            const tClasses = classes.filter((c) => c.trainerEmail?.toLowerCase() === uEmail);
+            const app = apps.find((a) => a.email?.toLowerCase() === uEmail);
+            const categories = [...new Set(tClasses.map((c) => c.category))];
+            const specialty = u.specialty || app?.specialty || (categories.length > 0 ? categories.join(" & ") : "Certified Coach");
+            trainers.push({
+              _id: u._id,
+              name: u.name,
+              email: u.email,
+              image: u.image || `https://ui-avatars.com/api/?name=${encodeURIComponent(u.name)}&background=f97316&color=fff`,
+              role: "trainer",
+              specialty,
+              classesCount: tClasses.length,
+            });
+          } else {
+            members.push({
+              _id: u._id,
+              name: u.name || "Athlete Member",
+              email: u.email,
+              image: u.image || `https://ui-avatars.com/api/?name=${encodeURIComponent(u.name || "User")}&background=10b981&color=fff`,
+              role: "user",
+              title: "Registered Athlete",
+            });
+          }
+        }
+
+        // Also add any trainers from classes collection that might not be in users table
+        const knownTrainerEmails = new Set(trainers.map((t) => t.email?.toLowerCase()));
+        for (const c of classes) {
+          if (c.trainerEmail && !knownTrainerEmails.has(c.trainerEmail.toLowerCase()) && c.trainerEmail.toLowerCase() !== userEmail) {
+            knownTrainerEmails.add(c.trainerEmail.toLowerCase());
+            trainers.push({
+              _id: "class_tr_" + c.trainerEmail,
+              name: c.trainerName || "Trainer",
+              email: c.trainerEmail,
+              image: c.trainerImage || `https://ui-avatars.com/api/?name=${encodeURIComponent(c.trainerName || "Trainer")}&background=f97316&color=fff`,
+              role: "trainer",
+              specialty: c.category || "Fitness Coach",
+              classesCount: classes.filter((x) => x.trainerEmail?.toLowerCase() === c.trainerEmail?.toLowerCase()).length,
+            });
+          }
+        }
+
+        if (userRole === "admin") {
+          // Admin can chat with everyone: trainers, users, and admins
+          return res.json({
+            role: "admin",
+            trainers,
+            users: members,
+            admins,
+            allowedCategories: ["trainers", "users", "admins"],
+          });
+        }
+
+        if (userRole === "trainer") {
+          // Trainer can chat with: fellow trainers, members/athletes, and platform admins
+          return res.json({
+            role: "trainer",
+            trainers,
+            users: members,
+            admins,
+            allowedCategories: ["trainers", "users", "admins"],
+          });
+        }
+
+        // Default: Member (User)
+        // User can only initiate chat with certified trainers
+        return res.json({
+          role: "user",
+          trainers,
+          users: [],
+          admins: [],
+          allowedCategories: ["trainers"],
+        });
+      } catch (err) {
+        console.error("Directory fetch error:", err);
+        res.status(500).json({ message: "Failed to load chat directory" });
+      }
+    });
+
     app.get("/api/chat/conversations", verifyToken, async (req, res) => {
       try {
-        const email = req.user.email;
+        const email = (req.user.email || "").toLowerCase().trim();
+        const emailRegex = new RegExp(`^${email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
         const conversations = await chatsCollection
-          .find({ participants: email })
+          .find({ participants: emailRegex })
           .sort({ lastMessageAt: -1 })
           .toArray();
         res.json(conversations);
@@ -2001,30 +2219,76 @@ async function run() {
           return res.status(400).json({ message: "Recipient email is required" });
         }
 
-        const senderEmail = req.user.email;
-        const senderName = req.user.name || "Athlete";
-        const senderImage = req.user.image || "";
-        const senderRole = req.user.role || "user";
+        const senderEmail = (req.user.email || "").toLowerCase().trim();
+        const targetEmail = recipientEmail.toLowerCase().trim();
 
+        if (senderEmail === targetEmail) {
+          return res.status(400).json({ message: "You cannot initiate a conversation with yourself" });
+        }
+
+        const senderRegex = new RegExp(`^${senderEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+        const targetRegex = new RegExp(`^${targetEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+
+        const senderDb = await usersCollection.findOne({ email: senderRegex });
+        const senderName = senderDb?.name || req.user.name || "Athlete";
+        const senderImage = senderDb?.image || req.user.image || "";
+        const senderRole = senderDb?.role || req.user.role || "user";
+
+        // 1. Check if conversation ALREADY exists in database
         let conversation = await chatsCollection.findOne({
-          participants: { $all: [senderEmail, recipientEmail] },
+          participants: { $all: [senderRegex, targetRegex] },
         });
 
-        if (!conversation) {
-          const newConv = {
-            participants: [senderEmail, recipientEmail],
-            participantDetails: [
-              { email: senderEmail, name: senderName, role: senderRole, image: senderImage },
-              { email: recipientEmail, name: recipientName || "Trainer", role: recipientRole || "trainer", image: recipientImage || "" },
-            ],
-            lastMessage: "Conversation started",
-            lastMessageAt: new Date(),
-            unread: { [recipientEmail]: 0, [senderEmail]: 0 },
-            createdAt: new Date(),
-          };
-          const result = await chatsCollection.insertOne(newConv);
-          conversation = { ...newConv, _id: result.insertedId };
+        // If conversation already exists, any participant (including user with admin) can access their existing conversation
+        if (conversation) {
+          return res.json(conversation);
         }
+
+        // 2. Lookup recipient's verified role from database
+        const targetUser = await usersCollection.findOne({ email: targetRegex });
+        const resolvedTargetRole = targetUser?.role || recipientRole || "user";
+
+        // 3. Enforce Role-Based Initiation Rules:
+        // - Admin: Can initiate chat with anyone (trainers, users, admins).
+        // - Trainer: Can initiate chat with users (athletes/students) and admins.
+        // - User: Can ONLY initiate chat with trainers! (Cannot start new chat with admin; admin must contact user first).
+        if (senderRole === "user") {
+          if (resolvedTargetRole !== "trainer") {
+            return res.status(403).json({
+              message: "Members can only initiate chats with certified Trainers. Platform administrators will contact you first if administrative support is required.",
+            });
+          }
+        }
+
+        if (senderRole === "trainer") {
+          if (resolvedTargetRole !== "user" && resolvedTargetRole !== "admin" && resolvedTargetRole !== "trainer") {
+            return res.status(403).json({
+              message: "Trainers can initiate chats with student members, fellow certified coaches, or platform administrators.",
+            });
+          }
+        }
+
+        const senderSafeKey = senderEmail.replace(/\./g, "_");
+        const targetSafeKey = targetEmail.replace(/\./g, "_");
+        const newConv = {
+          participants: [senderEmail, targetEmail],
+          participantDetails: [
+            { email: senderEmail, name: senderName, role: senderRole, image: senderImage },
+            {
+              email: targetEmail,
+              name: targetUser?.name || recipientName || (resolvedTargetRole === "admin" ? "Admin Support" : "Trainer"),
+              role: resolvedTargetRole,
+              image: targetUser?.image || recipientImage || "",
+            },
+          ],
+          lastMessage: "Conversation started",
+          lastMessageAt: new Date(),
+          unread: { [senderSafeKey]: 0, [targetSafeKey]: 0 },
+          createdAt: new Date(),
+          initiatedBy: senderEmail,
+        };
+        const result = await chatsCollection.insertOne(newConv);
+        conversation = { ...newConv, _id: result.insertedId };
 
         res.json(conversation);
       } catch (err) {
@@ -2040,9 +2304,12 @@ async function run() {
           return res.status(400).json({ message: "Invalid conversation ID" });
         }
 
+        const email = (req.user.email || "").toLowerCase().trim();
+        const emailRegex = new RegExp(`^${email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+
         const conv = await chatsCollection.findOne({
           _id: new ObjectId(conversationId),
-          participants: req.user.email,
+          participants: emailRegex,
         });
         if (!conv) {
           return res.status(403).json({ message: "Access denied to this conversation" });
@@ -2067,19 +2334,26 @@ async function run() {
           return res.status(400).json({ message: "Conversation ID and message text are required" });
         }
 
+        const senderEmail = (req.user.email || "").toLowerCase().trim();
+        const emailRegex = new RegExp(`^${senderEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+
         const conv = await chatsCollection.findOne({
           _id: new ObjectId(conversationId),
-          participants: req.user.email,
+          participants: emailRegex,
         });
         if (!conv) {
           return res.status(403).json({ message: "Access denied" });
         }
 
-        const otherParticipant = conv.participants.find((p) => p !== req.user.email);
+        const otherParticipant = conv.participants.find(
+          (p) => p.toLowerCase().trim() !== senderEmail
+        ) || conv.participants[0];
+
+        const otherSafeKey = (otherParticipant || "").toLowerCase().trim().replace(/\./g, "_");
 
         const newMsg = {
           conversationId: new ObjectId(conversationId),
-          senderEmail: req.user.email,
+          senderEmail: senderEmail,
           senderName: req.user.name || "User",
           senderImage: req.user.image || "",
           text: text.trim(),
@@ -2088,7 +2362,6 @@ async function run() {
 
         const result = await messagesCollection.insertOne(newMsg);
 
-        const unreadKey = `unread.${otherParticipant}`;
         await chatsCollection.updateOne(
           { _id: new ObjectId(conversationId) },
           {
@@ -2096,7 +2369,7 @@ async function run() {
               lastMessage: text.trim(),
               lastMessageAt: new Date(),
             },
-            $inc: { [unreadKey]: 1 },
+            $inc: { [`unread.${otherSafeKey}`]: 1 },
           }
         );
 
@@ -2111,10 +2384,11 @@ async function run() {
       try {
         const { conversationId } = req.params;
         if (ObjectId.isValid(conversationId)) {
-          const unreadKey = `unread.${req.user.email}`;
+          const email = (req.user.email || "").toLowerCase().trim();
+          const safeKey = email.replace(/\./g, "_");
           await chatsCollection.updateOne(
             { _id: new ObjectId(conversationId) },
-            { $set: { [unreadKey]: 0 } }
+            { $set: { [`unread.${safeKey}`]: 0 } }
           );
         }
         res.json({ success: true });
@@ -2511,24 +2785,11 @@ async function run() {
       }
     });
 
-    // Root check
-    app.get("/", (req, res) => {
-      res.json({
-        name: "PulseForge API",
-        status: "Operational",
-        version: "1.0.0",
-      });
-    });
-
-    // Start server
-    app.listen(port, () => {
-      console.log(`PulseForge Backend running on port ${port}`);
-    });
-  } catch (err) {
-    console.error("MongoDB Startup Connection Error:", err);
-  }
+// Start server locally if not running in Vercel serverless environment
+if (!process.env.VERCEL) {
+  app.listen(port, () => {
+    console.log(`PulseForge Backend running on port ${port}`);
+  });
 }
-
-run().catch(console.dir);
 
 module.exports = app;
