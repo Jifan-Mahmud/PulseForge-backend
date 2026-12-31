@@ -1,5 +1,20 @@
 const nodemailer = require("nodemailer");
 
+// Escape user-supplied values before interpolating into HTML email templates
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function getSafeBaseUrl() {
+  const raw = process.env.FRONTEND_URL || "http://localhost:3000";
+  return /^https?:\/\//i.test(raw) ? raw.replace(/\/+$/, "") : "http://localhost:3000";
+}
+
 // Create transporter if SMTP credentials are provided in .env, otherwise mock transporter
 const createTransporter = () => {
   if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
@@ -45,6 +60,14 @@ async function sendPulseForgeEmail({ to, subject, html, text }) {
 
 // Email Templates
 function getBookingConfirmationEmailTemplate({ userName, className, schedule, amount, bookingId, trainerName }) {
+  const safeUser = escapeHtml(userName || "Athlete");
+  const safeClass = escapeHtml(className || "Fitness Class");
+  const safeTrainer = escapeHtml(trainerName || "Certified Coach");
+  const safeSchedule = escapeHtml(schedule || "Upcoming Session");
+  const safeAmount = escapeHtml(amount ?? 0);
+  const safeBookingId = escapeHtml(bookingId || "");
+  const safeBaseUrl = escapeHtml(getSafeBaseUrl());
+
   return `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #0f172a; color: #f8fafc; border-radius: 12px; overflow: hidden; border: 1px solid #334155;">
       <div style="background: linear-gradient(135deg, #f97316 0%, #ea580c 100%); padding: 24px; text-align: center;">
@@ -52,19 +75,19 @@ function getBookingConfirmationEmailTemplate({ userName, className, schedule, am
         <p style="margin: 6px 0 0; color: #ffedd5; font-size: 14px;">Official Workout Booking Confirmation</p>
       </div>
       <div style="padding: 28px;">
-        <p style="font-size: 16px; color: #cbd5e1;">Hey <strong style="color: #f8fafc;">${userName || "Athlete"}</strong>,</p>
+        <p style="font-size: 16px; color: #cbd5e1;">Hey <strong style="color: #f8fafc;">${safeUser}</strong>,</p>
         <p style="font-size: 15px; color: #94a3b8; line-height: 1.6;">Your training session has been successfully booked and paid for. Get ready to push your boundaries!</p>
         
         <div style="background: #1e293b; border-radius: 8px; padding: 20px; margin: 24px 0; border: 1px solid #475569;">
           <h3 style="margin-top: 0; color: #f97316; font-size: 18px; border-bottom: 1px solid #334155; padding-bottom: 8px;">Session Overview</h3>
-          <p style="margin: 8px 0; font-size: 14px;"><strong style="color: #cbd5e1;">Class:</strong> <span style="color: #f8fafc;">${className}</span></p>
-          <p style="margin: 8px 0; font-size: 14px;"><strong style="color: #cbd5e1;">Trainer:</strong> <span style="color: #f8fafc;">${trainerName || "Certified Coach"}</span></p>
-          <p style="margin: 8px 0; font-size: 14px;"><strong style="color: #cbd5e1;">Schedule:</strong> <span style="color: #f8fafc;">${schedule || "Upcoming Session"}</span></p>
-          <p style="margin: 8px 0; font-size: 14px;"><strong style="color: #cbd5e1;">Amount Paid:</strong> <span style="color: #22c55e; font-weight: bold;">$${amount} (USD)</span></p>
-          <p style="margin: 8px 0; font-size: 12px; color: #64748b;">Booking Reference: #${bookingId}</p>
+          <p style="margin: 8px 0; font-size: 14px;"><strong style="color: #cbd5e1;">Class:</strong> <span style="color: #f8fafc;">${safeClass}</span></p>
+          <p style="margin: 8px 0; font-size: 14px;"><strong style="color: #cbd5e1;">Trainer:</strong> <span style="color: #f8fafc;">${safeTrainer}</span></p>
+          <p style="margin: 8px 0; font-size: 14px;"><strong style="color: #cbd5e1;">Schedule:</strong> <span style="color: #f8fafc;">${safeSchedule}</span></p>
+          <p style="margin: 8px 0; font-size: 14px;"><strong style="color: #cbd5e1;">Amount Paid:</strong> <span style="color: #22c55e; font-weight: bold;">$${safeAmount} (USD)</span></p>
+          <p style="margin: 8px 0; font-size: 12px; color: #64748b;">Booking Reference: #${safeBookingId}</p>
         </div>
 
-        <p style="font-size: 13px; color: #94a3b8;">You can view and download your full branded PDF invoice directly from your <a href="${process.env.FRONTEND_URL || 'http://localhost:3000'}/dashboard/booked-classes" style="color: #f97316; text-decoration: underline;">PulseForge Dashboard</a>.</p>
+        <p style="font-size: 13px; color: #94a3b8;">You can view and download your full branded PDF invoice directly from your <a href="${safeBaseUrl}/dashboard/booked-classes" style="color: #f97316; text-decoration: underline;">PulseForge Dashboard</a>.</p>
       </div>
       <div style="background: #020617; padding: 16px; text-align: center; border-top: 1px solid #1e293b;">
         <p style="margin: 0; font-size: 12px; color: #64748b;">© 2026 PulseForge Elite Fitness. All rights reserved.</p>
@@ -74,7 +97,11 @@ function getBookingConfirmationEmailTemplate({ userName, className, schedule, am
 }
 
 function getTrainerApplicationReviewEmailTemplate({ userName, status, feedback }) {
-  const isApproved = status === "approved";
+  const isApproved = String(status || "").toLowerCase() === "approved";
+  const safeUser = escapeHtml(userName || "Applicant");
+  const safeStatus = escapeHtml(status || "Reviewed");
+  const safeFeedback = feedback ? escapeHtml(feedback) : "";
+
   return `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #0f172a; color: #f8fafc; border-radius: 12px; overflow: hidden; border: 1px solid #334155;">
       <div style="background: ${isApproved ? 'linear-gradient(135deg, #10b981 0%, #059669 100%)' : 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)'}; padding: 24px; text-align: center;">
@@ -82,12 +109,12 @@ function getTrainerApplicationReviewEmailTemplate({ userName, status, feedback }
         <p style="margin: 6px 0 0; color: #f8fafc; font-size: 14px;">Trainer Application Update</p>
       </div>
       <div style="padding: 28px;">
-        <p style="font-size: 16px; color: #cbd5e1;">Hello <strong style="color: #f8fafc;">${userName}</strong>,</p>
+        <p style="font-size: 16px; color: #cbd5e1;">Hello <strong style="color: #f8fafc;">${safeUser}</strong>,</p>
         <p style="font-size: 15px; color: #94a3b8; line-height: 1.6;">Your application to become a certified PulseForge trainer has been reviewed by the administration.</p>
         
         <div style="background: #1e293b; border-radius: 8px; padding: 18px; margin: 20px 0; border: 1px solid #334155;">
-          <p style="margin: 0; font-size: 15px;"><strong style="color: #cbd5e1;">Review Status:</strong> <span style="color: ${isApproved ? '#34d399' : '#f87171'}; font-weight: bold; text-transform: uppercase;">${status}</span></p>
-          ${feedback ? `<p style="margin: 12px 0 0; font-size: 14px; color: #94a3b8;"><strong style="color: #cbd5e1;">Admin Feedback:</strong> "${feedback}"</p>` : ''}
+          <p style="margin: 0; font-size: 15px;"><strong style="color: #cbd5e1;">Review Status:</strong> <span style="color: ${isApproved ? '#34d399' : '#f87171'}; font-weight: bold; text-transform: uppercase;">${safeStatus}</span></p>
+          ${safeFeedback ? `<p style="margin: 12px 0 0; font-size: 14px; color: #94a3b8;"><strong style="color: #cbd5e1;">Admin Feedback:</strong> "${safeFeedback}"</p>` : ''}
         </div>
 
         ${isApproved ? '<p style="font-size: 14px; color: #34d399;">Congratulations! Your account has been upgraded to <strong>Trainer</strong>. You can now access the Trainer Dashboard to create classes and engage with students.</p>' : '<p style="font-size: 14px; color: #94a3b8;">You may refine your qualifications based on the feedback and submit a new application from your dashboard anytime.</p>'}

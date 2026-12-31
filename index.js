@@ -4,31 +4,106 @@ const express = require("express");
 const cors = require("cors");
 const cookieParser = require("cookie-parser");
 const { MongoClient, ObjectId, ServerApiVersion } = require("mongodb");
-const { createToken, verifyToken, optionalToken } = require("./jwt");
+const { createToken, verifyToken, verifyTokenString, optionalToken } = require("./jwt");
 const bcrypt = require("bcrypt");
 const { sendPulseForgeEmail, getBookingConfirmationEmailTemplate, getTrainerApplicationReviewEmailTemplate } = require("./email");
 
 const app = express();
+app.disable("x-powered-by");
+
 const port = process.env.PORT || 5000;
 const uri = process.env.MONGODB_URI;
 const dbName = process.env.DB_NAME;
 const frontendUrl = process.env.FRONTEND_URL || "http://localhost:3000";
+const isProd = process.env.NODE_ENV === "production" || process.env.VERCEL === "1";
+
+// Security helpers
+const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const isSafeUrl = (value) => {
+  if (!value) return true;
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(trimmed)) return true;
+  return false;
+};
+
+const getCookieOptions = () => ({
+  httpOnly: true,
+  secure: isProd,
+  sameSite: isProd ? "none" : "lax",
+  maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+});
+
+// Lightweight in-memory rate limiter for auth endpoints
+const rateLimitStore = new Map();
+const createRateLimiter = ({ windowMs, max, keyPrefix }) => (req, res, next) => {
+  const now = Date.now();
+  const clientIp =
+    (req.headers["x-forwarded-for"] || "").toString().split(",")[0].trim() ||
+    req.socket?.remoteAddress ||
+    "unknown";
+  const key = `${keyPrefix}:${clientIp}`;
+
+  if (rateLimitStore.size > 5000) {
+    for (const [k, entry] of rateLimitStore.entries()) {
+      if (now > entry.resetAt) rateLimitStore.delete(k);
+    }
+  }
+
+  let entry = rateLimitStore.get(key);
+  if (!entry || now > entry.resetAt) {
+    entry = { count: 0, resetAt: now + windowMs };
+    rateLimitStore.set(key, entry);
+  }
+
+  entry.count += 1;
+  if (entry.count > max) {
+    return res.status(429).json({
+      message: "Too many requests. Please wait a few minutes and try again.",
+    });
+  }
+  next();
+};
+
+const loginLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 20, keyPrefix: "login" });
+const registerLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10, keyPrefix: "register" });
+const jwtLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 30, keyPrefix: "jwt" });
+
+// Security response headers
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  if (isProd) {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+  next();
+});
+
+// Strict CORS origin whitelist
+const allowedExactOrigins = new Set([
+  "http://localhost:3000",
+  "http://localhost:5173",
+  "https://assignment-10-frontend-amber.vercel.app",
+  frontendUrl,
+]);
+const allowedPreviewOriginRegex = /^https:\/\/assignment-10-frontend(?:-[a-z0-9-]+)?\.vercel\.app$/i;
 
 // Middlewares
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (like mobile apps, curl, server-to-server)
+      // Allow requests with no origin (curl, mobile apps, server-to-server)
       if (!origin) return callback(null, true);
 
-      // Whitelist trusted origins: localhost, local IP, frontendUrl, and Vercel production/preview domains
       if (
-        origin.startsWith("http://localhost:") ||
-        origin.startsWith("http://127.0.0.1:") ||
-        origin === "http://localhost:3000" ||
-        origin === "http://localhost:5173" ||
-        origin === frontendUrl ||
-        origin.endsWith(".vercel.app")
+        /^http:\/\/(localhost|127\.0\.0\.1):\d+$/i.test(origin) ||
+        allowedExactOrigins.has(origin) ||
+        allowedPreviewOriginRegex.test(origin)
       ) {
         return callback(null, true);
       }
@@ -37,8 +112,8 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json({ limit: "10mb" }));
-app.use(express.urlencoded({ extended: true, limit: "10mb" }));
+app.use(express.json({ limit: "2mb" }));
+app.use(express.urlencoded({ extended: true, limit: "2mb" }));
 app.use(cookieParser());
 
 // Immediate Root Health Check for Vercel
@@ -132,10 +207,10 @@ app.use(async (req, res, next) => {
     });
   }
 });
-    // Helper: Find user by email
+    // Helper: Find user by email (strictly guards against NoSQL operator objects)
     const getUserByEmail = async (email) => {
-      if (!email) return null;
-      return await usersCollection.findOne({ email });
+      if (!email || typeof email !== "string") return null;
+      return await usersCollection.findOne({ email: email.trim() });
     };
 
     // Middleware: Soft block check for state-changing requests
@@ -180,35 +255,76 @@ app.use(async (req, res, next) => {
        1. AUTH & JWT ENDPOINTS (jose-cjs + HTTPOnly Cookie)
        ======================================================== */
 
-    // Issue / Refresh JWT Token and save/sync user in DB
-    app.post("/api/jwt", async (req, res) => {
+    // Issue / Refresh JWT Token (requires verified Better Auth sessionToken or valid existing JWT)
+    app.post("/api/jwt", jwtLimiter, async (req, res) => {
       try {
-        const { email, name, image, role } = req.body;
-        if (!email) {
-          return res.status(400).json({ message: "Email is required" });
+        const { sessionToken } = req.body || {};
+        let verifiedEmail = null;
+        let verifiedName = null;
+        let verifiedImage = "";
+        let verifiedRoleHint = "user";
+
+        // Path A: Verify Better Auth session token directly against shared MongoDB session store
+        if (typeof sessionToken === "string" && sessionToken.trim().length >= 10 && sessionToken.length <= 512) {
+          const baSession = await db.collection("session").findOne({
+            token: sessionToken.trim(),
+            expiresAt: { $gt: new Date() },
+          });
+
+          if (!baSession || !baSession.userId) {
+            return res.status(401).json({ message: "Invalid or expired authentication session" });
+          }
+
+          const baUserQuery = ObjectId.isValid(baSession.userId)
+            ? { _id: new ObjectId(baSession.userId) }
+            : { _id: baSession.userId };
+          const baUser = await db.collection("user").findOne(baUserQuery);
+
+          if (!baUser || !baUser.email) {
+            return res.status(401).json({ message: "Session user not found" });
+          }
+
+          verifiedEmail = baUser.email.trim();
+          verifiedName = baUser.name || "Member";
+          verifiedImage = isSafeUrl(baUser.image) ? baUser.image || "" : "";
+          verifiedRoleHint = baUser.role === "trainer" ? "trainer" : "user";
+        } else {
+          // Path B: Refresh only if caller already holds a cryptographically valid JWT
+          const existingToken =
+            req.cookies?.pulseforge_token ||
+            req.headers.authorization?.replace(/^Bearer\s+/i, "");
+          if (!existingToken) {
+            return res.status(401).json({ message: "Valid authentication session required" });
+          }
+          const payload = await verifyTokenString(existingToken);
+          if (!payload || !payload.email) {
+            return res.status(401).json({ message: "Invalid or expired token" });
+          }
+          verifiedEmail = payload.email;
+          verifiedName = payload.name || "Member";
         }
 
-        // Upsert user in DB
-        let user = await getUserByEmail(email);
+        // Upsert verified user in DB (never allows self-assigning "admin")
+        let user = await getUserByEmail(verifiedEmail);
         if (!user) {
-          // Security: Prevent privilege escalation; unauthenticated users cannot self-assign "admin"
-          const safeRole = role === "trainer" ? "trainer" : "user";
+          if (!sessionToken) {
+            return res.status(404).json({ message: "User not found" });
+          }
           const newUser = {
-            name: name || "User",
-            email,
-            image: image || "",
-            role: safeRole,
+            name: verifiedName,
+            email: verifiedEmail,
+            image: verifiedImage,
+            role: verifiedRoleHint,
             status: "active",
             createdAt: new Date(),
           };
           const insertResult = await usersCollection.insertOne(newUser);
           user = { ...newUser, _id: insertResult.insertedId };
-        } else {
-          // If name or image changed, update softly
-          if ((name && user.name !== name) || (image && user.image !== image)) {
+        } else if (sessionToken) {
+          if ((verifiedName && user.name !== verifiedName) || (verifiedImage && user.image !== verifiedImage)) {
             await usersCollection.updateOne(
-              { email },
-              { $set: { name: name || user.name, image: image || user.image } }
+              { email: user.email },
+              { $set: { name: verifiedName || user.name, image: verifiedImage || user.image } }
             );
           }
         }
@@ -225,12 +341,7 @@ app.use(async (req, res, next) => {
         const token = await createToken(tokenPayload);
 
         // Store JWT securely in HTTPOnly Cookie
-        res.cookie("pulseforge_token", token, {
-          httpOnly: true,
-          secure: process.env.NODE_ENV === "production",
-          sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-          maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-        });
+        res.cookie("pulseforge_token", token, getCookieOptions());
 
         res.json({
           success: true,
@@ -251,14 +362,15 @@ app.use(async (req, res, next) => {
     });
 
     // Direct Login with email + password (for seeded and registered users)
-    app.post("/api/login", async (req, res) => {
+    app.post("/api/login", loginLimiter, async (req, res) => {
       try {
-        const { email, password } = req.body;
-        if (!email || !password) {
+        const { email, password } = req.body || {};
+        if (typeof email !== "string" || typeof password !== "string" || !email.trim() || !password) {
           return res.status(400).json({ message: "Email and password are required" });
         }
 
-        const user = await getUserByEmail(email);
+        const cleanEmail = email.trim();
+        const user = await getUserByEmail(cleanEmail);
         if (!user) {
           return res.status(401).json({ message: "Invalid email or password" });
         }
@@ -283,12 +395,7 @@ app.use(async (req, res, next) => {
 
         const token = await createToken(tokenPayload);
 
-        res.cookie("pulseforge_token", token, {
-          httpOnly: true,
-          secure: process.env.NODE_ENV === "production",
-          sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-          maxAge: 7 * 24 * 60 * 60 * 1000,
-        });
+        res.cookie("pulseforge_token", token, getCookieOptions());
 
         res.json({
           success: true,
@@ -309,16 +416,29 @@ app.use(async (req, res, next) => {
     });
 
     // Direct Register with email + password + role
-    app.post("/api/register", async (req, res) => {
+    app.post("/api/register", registerLimiter, async (req, res) => {
       try {
-        const { name, email, password, image, role } = req.body;
-        if (!name || !email || !password) {
+        const { name, email, password, image, role } = req.body || {};
+        if (
+          typeof name !== "string" ||
+          typeof email !== "string" ||
+          typeof password !== "string" ||
+          !name.trim() ||
+          !email.trim() ||
+          !password
+        ) {
           return res.status(400).json({ message: "Name, email, and password are required" });
         }
 
+        const cleanName = name.trim().slice(0, 100);
+        const cleanEmail = email.trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+          return res.status(400).json({ message: "Please provide a valid email address" });
+        }
+
         // Password validation
-        if (password.length < 6) {
-          return res.status(400).json({ message: "Password must be at least 6 characters" });
+        if (password.length < 6 || password.length > 128) {
+          return res.status(400).json({ message: "Password must be between 6 and 128 characters" });
         }
         if (!/[A-Z]/.test(password)) {
           return res.status(400).json({ message: "Password must include at least one uppercase letter" });
@@ -327,8 +447,10 @@ app.use(async (req, res, next) => {
           return res.status(400).json({ message: "Password must include at least one lowercase letter" });
         }
 
-        // Check if user already exists
-        const existing = await getUserByEmail(email);
+        // Check if user already exists (case-insensitive)
+        const existing = await usersCollection.findOne({
+          email: new RegExp(`^${escapeRegex(cleanEmail)}$`, "i"),
+        });
         if (existing) {
           return res.status(409).json({ message: "An account with this email already exists" });
         }
@@ -336,12 +458,16 @@ app.use(async (req, res, next) => {
         const hashedPassword = await bcrypt.hash(password, 10);
 
         const allowedRole = role === "trainer" ? "trainer" : "user";
+        const safeImage =
+          image && isSafeUrl(image)
+            ? image.trim()
+            : `https://ui-avatars.com/api/?name=${encodeURIComponent(cleanName)}&background=10b981&color=000`;
 
         const newUser = {
-          name,
-          email,
+          name: cleanName,
+          email: cleanEmail,
           password: hashedPassword,
-          image: image || `https://ui-avatars.com/api/?name=${encodeURIComponent(name)}&background=10b981&color=000`,
+          image: safeImage,
           role: allowedRole,
           status: "active",
           createdAt: new Date(),
@@ -361,12 +487,7 @@ app.use(async (req, res, next) => {
 
         const token = await createToken(tokenPayload);
 
-        res.cookie("pulseforge_token", token, {
-          httpOnly: true,
-          secure: process.env.NODE_ENV === "production",
-          sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-          maxAge: 7 * 24 * 60 * 60 * 1000,
-        });
+        res.cookie("pulseforge_token", token, getCookieOptions());
 
         res.status(201).json({
           success: true,
@@ -390,8 +511,8 @@ app.use(async (req, res, next) => {
     app.post("/api/logout", (req, res) => {
       res.clearCookie("pulseforge_token", {
         httpOnly: true,
-        secure: process.env.NODE_ENV === "production",
-        sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
+        secure: isProd,
+        sameSite: isProd ? "none" : "lax",
       });
       res.json({ success: true, message: "Logged out successfully" });
     });
@@ -433,19 +554,19 @@ app.use(async (req, res, next) => {
 
         const query = { status: "Approved" };
 
-        // Comprehensive search across class name, trainer name, category, and description
-        if (search && search.trim()) {
-          const s = search.trim();
+        // Comprehensive search across class name, trainer name, category, and description (ReDoS-safe)
+        if (typeof search === "string" && search.trim()) {
+          const safeSearch = escapeRegex(search.trim().slice(0, 100));
           query.$or = [
-            { name: { $regex: s, $options: "i" } },
-            { trainerName: { $regex: s, $options: "i" } },
-            { category: { $regex: s, $options: "i" } },
-            { description: { $regex: s, $options: "i" } },
+            { name: { $regex: safeSearch, $options: "i" } },
+            { trainerName: { $regex: safeSearch, $options: "i" } },
+            { category: { $regex: safeSearch, $options: "i" } },
+            { description: { $regex: safeSearch, $options: "i" } },
           ];
         }
 
         // Filter by category using MongoDB $in (Challenge Requirement 2)
-        if (category && category !== "all") {
+        if (typeof category === "string" && category && category !== "all") {
           const categories = category
             .split(",")
             .map((c) => c.trim())
@@ -456,7 +577,7 @@ app.use(async (req, res, next) => {
         }
 
         const pageNum = Math.max(1, parseInt(page) || 1);
-        const limitNum = Math.max(1, parseInt(limit) || 6);
+        const limitNum = Math.min(100, Math.max(1, parseInt(limit) || 6));
         const skip = (pageNum - 1) * limitNum;
 
         // Sorting: If featured, sort by bookingCount desc
@@ -538,22 +659,30 @@ app.use(async (req, res, next) => {
             description,
           } = req.body;
 
-          if (!name || !category || !price) {
+          if (!name || !category || price === undefined || price === null || price === "") {
             return res.status(400).json({ message: "Missing required class fields" });
           }
+
+          const numericPrice = Number(price);
+          if (!Number.isFinite(numericPrice) || numericPrice < 0) {
+            return res.status(400).json({ message: "Price must be a valid non-negative number" });
+          }
+
+          const safeImage =
+            image && isSafeUrl(image)
+              ? image.trim()
+              : "https://images.unsplash.com/photo-1534438327276-14e5300c3a48?q=80&w=1000&auto=format&fit=crop";
 
           const user = await getUserByEmail(req.user.email);
 
           const newClass = {
-            name,
-            image:
-              image ||
-              "https://images.unsplash.com/photo-1534438327276-14e5300c3a48?q=80&w=1000&auto=format&fit=crop",
-            category,
+            name: String(name).trim(),
+            image: safeImage,
+            category: String(category).trim(),
             difficulty: difficulty || "All Levels",
             duration: duration || "60 mins",
             schedule: schedule || "Mon, Wed, Fri - 08:00 AM",
-            price: Number(price) || 0,
+            price: numericPrice,
             description: description || "",
             trainerName: user.name,
             trainerEmail: user.email,
@@ -611,8 +740,18 @@ app.use(async (req, res, next) => {
 
         allowedTrainerFields.forEach((field) => {
           if (req.body[field] !== undefined) {
-            updateData[field] =
-              field === "price" ? Number(req.body[field]) : req.body[field];
+            if (field === "price") {
+              const numericPrice = Number(req.body[field]);
+              if (Number.isFinite(numericPrice) && numericPrice >= 0) {
+                updateData[field] = numericPrice;
+              }
+            } else if (field === "image") {
+              if (isSafeUrl(req.body[field])) {
+                updateData[field] = String(req.body[field]).trim();
+              }
+            } else {
+              updateData[field] = req.body[field];
+            }
           }
         });
 
@@ -688,10 +827,26 @@ app.use(async (req, res, next) => {
       }
     });
 
-    // GET /api/classes/:id/students - View Attendees/Students for a specific class
+    // GET /api/classes/:id/students - View Attendees/Students for a specific class (owner trainer or admin only)
     app.get("/api/classes/:id/students", verifyToken, verifyTrainer, async (req, res) => {
       try {
         const { id } = req.params;
+        if (!ObjectId.isValid(id)) {
+          return res.status(400).json({ message: "Invalid class ID format" });
+        }
+
+        const classItem = await classesCollection.findOne({ _id: new ObjectId(id) });
+        if (!classItem) {
+          return res.status(404).json({ message: "Class not found" });
+        }
+
+        const caller = await getUserByEmail(req.user.email);
+        const isAdmin = caller?.role === "admin";
+        const isOwner = classItem.trainerEmail?.toLowerCase() === req.user.email?.toLowerCase();
+        if (!isAdmin && !isOwner) {
+          return res.status(403).json({ message: "Unauthorized to view students for this class" });
+        }
+
         const attendees = await bookingsCollection
           .find({ classId: id })
           .sort({ paidAt: -1 })
@@ -818,9 +973,9 @@ app.use(async (req, res, next) => {
       checkBlockedUser,
       async (req, res) => {
         try {
-          const { classId, transactionId } = req.body;
-          if (!classId) {
-            return res.status(400).json({ message: "Class ID is required" });
+          const { classId, transactionId } = req.body || {};
+          if (!classId || typeof classId !== "string" || !ObjectId.isValid(classId)) {
+            return res.status(400).json({ message: "Valid Class ID is required" });
           }
 
           // Crucial validation: Check if user already booked this class
@@ -841,6 +996,36 @@ app.use(async (req, res, next) => {
           });
           if (!singleClass) {
             return res.status(404).json({ message: "Class not found" });
+          }
+
+          // Verify PaymentIntent server-side when live/test Stripe secret key is configured
+          const stripeKey = process.env.STRIPE_SECRET_KEY;
+          const isRealStripeConfigured =
+            Boolean(stripeKey) && !stripeKey.includes("Mock") && stripeKey.startsWith("sk_");
+          if (isRealStripeConfigured) {
+            if (typeof transactionId !== "string" || !transactionId.startsWith("pi_")) {
+              return res.status(400).json({ message: "Valid Stripe payment confirmation is required" });
+            }
+
+            const existingTx = await bookingsCollection.findOne({ transactionId });
+            if (existingTx) {
+              return res.status(409).json({ message: "This payment transaction has already been redeemed" });
+            }
+
+            try {
+              const stripe = require("stripe")(stripeKey);
+              const paymentIntent = await stripe.paymentIntents.retrieve(transactionId);
+              if (
+                paymentIntent.status !== "succeeded" ||
+                paymentIntent.metadata?.classId !== classId ||
+                paymentIntent.metadata?.userEmail?.toLowerCase() !== req.user.email?.toLowerCase()
+              ) {
+                return res.status(400).json({ message: "Payment verification failed for this class booking" });
+              }
+            } catch (verifyErr) {
+              console.error("Stripe verification error:", verifyErr.message);
+              return res.status(400).json({ message: "Could not verify payment with Stripe" });
+            }
           }
 
           let user = await getUserByEmail(req.user.email);
@@ -948,67 +1133,6 @@ app.use(async (req, res, next) => {
       }
     });
 
-    // Create Payment Intent / Process Stripe Payment
-    app.post("/api/create-payment-intent", verifyToken, checkBlockedUser, async (req, res) => {
-      try {
-        const { classId } = req.body;
-        if (!classId) {
-          return res.status(400).json({ message: "Class ID required" });
-        }
-
-        // Check if already booked
-        const alreadyBooked = await bookingsCollection.findOne({
-          classId,
-          userEmail: req.user.email,
-        });
-
-        if (alreadyBooked) {
-          return res.status(400).json({ message: "You have already booked this class" });
-        }
-
-        const classItem = await classesCollection.findOne({ _id: new ObjectId(classId) });
-        if (!classItem) {
-          return res.status(404).json({ message: "Class not found" });
-        }
-
-        // Generate client secret for Stripe or mock client secret
-        const amount = Math.round(Number(classItem.price) * 100); // in cents
-
-        let clientSecret = "";
-        try {
-          if (process.env.STRIPE_SECRET_KEY && !process.env.STRIPE_SECRET_KEY.includes("Mock")) {
-            const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
-            const paymentIntent = await stripe.paymentIntents.create({
-              amount: Math.max(100, amount),
-              currency: "usd",
-              payment_method_types: ["card"],
-              metadata: {
-                classId,
-                className: classItem.name,
-                userEmail: req.user.email,
-              },
-            });
-            clientSecret = paymentIntent.client_secret;
-          } else {
-            // Secure fallback test client_secret
-            clientSecret = `pi_mock_${Date.now()}_secret_${Math.random().toString(36).substring(2)}`;
-          }
-        } catch (stripeErr) {
-          console.warn("Stripe live init note, using fallback client secret:", stripeErr.message);
-          clientSecret = `pi_mock_${Date.now()}_secret_${Math.random().toString(36).substring(2)}`;
-        }
-
-        res.json({
-          clientSecret,
-          amount: classItem.price,
-          className: classItem.name,
-          trainerName: classItem.trainerName,
-        });
-      } catch (err) {
-        res.status(500).json({ message: "Payment setup error" });
-      }
-    });
-
     /* ========================================================
        4. FAVORITES ENDPOINTS
        ======================================================== */
@@ -1030,9 +1154,9 @@ app.use(async (req, res, next) => {
     // Add to Favorites
     app.post("/api/favorites", verifyToken, checkBlockedUser, async (req, res) => {
       try {
-        const { classId } = req.body;
-        if (!classId) {
-          return res.status(400).json({ message: "Class ID is required" });
+        const { classId } = req.body || {};
+        if (!classId || typeof classId !== "string" || !ObjectId.isValid(classId)) {
+          return res.status(400).json({ message: "Valid Class ID is required" });
         }
 
         // Duplicate check
@@ -1372,7 +1496,7 @@ app.use(async (req, res, next) => {
     app.get("/api/users/trainers", async (req, res) => {
       try {
         const trainers = await usersCollection
-          .find({ role: "trainer" })
+          .find({ role: "trainer" }, { projection: { password: 0 } })
           .sort({ createdAt: -1 })
           .toArray();
 
@@ -1433,7 +1557,7 @@ app.use(async (req, res, next) => {
       try {
         const { page = 1, limit = 4 } = req.query;
         const pageNum = Math.max(1, parseInt(page) || 1);
-        const limitNum = Math.max(1, parseInt(limit) || 4);
+        const limitNum = Math.min(50, Math.max(1, parseInt(limit) || 4));
         const skip = (pageNum - 1) * limitNum;
 
         const total = await forumPostsCollection.countDocuments();
@@ -1503,12 +1627,15 @@ app.use(async (req, res, next) => {
 
           const user = await getUserByEmail(req.user.email);
 
+          const safeImage =
+            image && isSafeUrl(image)
+              ? image.trim()
+              : "https://images.unsplash.com/photo-1517838277536-f5f99be501cd?q=80&w=1000&auto=format&fit=crop";
+
           const newPost = {
-            title,
-            image:
-              image ||
-              "https://images.unsplash.com/photo-1517838277536-f5f99be501cd?q=80&w=1000&auto=format&fit=crop",
-            description,
+            title: String(title).trim(),
+            image: safeImage,
+            description: String(description).trim(),
             authorName: user.name,
             authorEmail: user.email,
             authorRole: user.role,
@@ -2278,7 +2405,7 @@ app.use(async (req, res, next) => {
               email: targetEmail,
               name: targetUser?.name || recipientName || (resolvedTargetRole === "admin" ? "Admin Support" : "Trainer"),
               role: resolvedTargetRole,
-              image: targetUser?.image || recipientImage || "",
+              image: targetUser?.image || (isSafeUrl(recipientImage) ? recipientImage : ""),
             },
           ],
           lastMessage: "Conversation started",
@@ -2385,9 +2512,10 @@ app.use(async (req, res, next) => {
         const { conversationId } = req.params;
         if (ObjectId.isValid(conversationId)) {
           const email = (req.user.email || "").toLowerCase().trim();
+          const emailRegex = new RegExp(`^${escapeRegex(email)}$`, "i");
           const safeKey = email.replace(/\./g, "_");
           await chatsCollection.updateOne(
-            { _id: new ObjectId(conversationId) },
+            { _id: new ObjectId(conversationId), participants: emailRegex },
             { $set: { [`unread.${safeKey}`]: 0 } }
           );
         }
@@ -2438,7 +2566,7 @@ app.use(async (req, res, next) => {
       }
     });
 
-    app.post("/api/plans/assign", verifyToken, checkBlockedUser, async (req, res) => {
+    app.post("/api/plans/assign", verifyToken, verifyTrainer, checkBlockedUser, async (req, res) => {
       try {
         const {
           memberEmail,
@@ -2451,14 +2579,15 @@ app.use(async (req, res, next) => {
           targetFatGrams,
           meals,
           workouts,
-        } = req.body;
+        } = req.body || {};
 
-        if (!memberEmail) {
-          return res.status(400).json({ message: "Member email is required" });
+        if (!memberEmail || typeof memberEmail !== "string" || !memberEmail.trim()) {
+          return res.status(400).json({ message: "Valid member email is required" });
         }
+        const cleanMemberEmail = memberEmail.trim();
 
         const planDoc = {
-          memberEmail,
+          memberEmail: cleanMemberEmail,
           trainerEmail: req.user.email,
           trainerName: req.user.name || "PulseForge Trainer",
           title: title || "Personalized Fitness Protocol",
@@ -2468,19 +2597,19 @@ app.use(async (req, res, next) => {
           targetProteinGrams: Number(targetProteinGrams) || 150,
           targetCarbsGrams: Number(targetCarbsGrams) || 200,
           targetFatGrams: Number(targetFatGrams) || 60,
-          meals: meals || [],
-          workouts: workouts || [],
+          meals: Array.isArray(meals) ? meals : [],
+          workouts: Array.isArray(workouts) ? workouts : [],
           updatedAt: new Date(),
         };
 
         await plansCollection.updateOne(
-          { memberEmail },
+          { memberEmail: cleanMemberEmail },
           { $set: planDoc },
           { upsert: true }
         );
 
         await notificationsCollection.insertOne({
-          userEmail: memberEmail,
+          userEmail: cleanMemberEmail,
           title: "🥗 New Plan Assigned!",
           message: `${req.user.name || "Your Trainer"} assigned or updated your custom Diet & Workout protocol.`,
           type: "success",
@@ -2495,7 +2624,7 @@ app.use(async (req, res, next) => {
       }
     });
 
-    app.get("/api/plans/trainer/clients", verifyToken, async (req, res) => {
+    app.get("/api/plans/trainer/clients", verifyToken, verifyTrainer, async (req, res) => {
       try {
         const trainerEmail = req.user.email;
         const trainerClasses = await classesCollection
@@ -2541,7 +2670,7 @@ app.use(async (req, res, next) => {
       }
     });
 
-    app.post("/api/plans/log", verifyToken, async (req, res) => {
+    app.post("/api/plans/log", verifyToken, checkBlockedUser, async (req, res) => {
       try {
         const { date, completedWorkouts, completedMeals, waterConsumedLiters, notes } = req.body;
         if (!date) return res.status(400).json({ message: "Date is required" });
@@ -2614,7 +2743,7 @@ app.use(async (req, res, next) => {
           waist: waist ? Number(waist) : null,
           biceps: biceps ? Number(biceps) : null,
           notes: notes || "",
-          photoUrl: photoUrl || "",
+          photoUrl: photoUrl && isSafeUrl(photoUrl) ? photoUrl.trim() : "",
           createdAt: new Date(),
         };
 
@@ -2648,6 +2777,9 @@ app.use(async (req, res, next) => {
     app.get("/api/reviews/class/:classId", async (req, res) => {
       try {
         const { classId } = req.params;
+        if (!ObjectId.isValid(classId)) {
+          return res.status(400).json({ message: "Invalid class ID format" });
+        }
         const reviews = await reviewsCollection
           .find({ classId })
           .sort({ createdAt: -1 })
@@ -2676,9 +2808,14 @@ app.use(async (req, res, next) => {
 
     app.post("/api/reviews", verifyToken, checkBlockedUser, async (req, res) => {
       try {
-        const { classId, rating, comment } = req.body;
-        if (!classId || !rating || !comment?.trim()) {
-          return res.status(400).json({ message: "Class ID, rating (1-5), and review text are required" });
+        const { classId, rating, comment } = req.body || {};
+        if (!classId || typeof classId !== "string" || !ObjectId.isValid(classId) || rating === undefined || !comment?.trim()) {
+          return res.status(400).json({ message: "Valid Class ID, rating (1-5), and review text are required" });
+        }
+
+        const numericRating = Number(rating);
+        if (!Number.isInteger(numericRating) || numericRating < 1 || numericRating > 5) {
+          return res.status(400).json({ message: "Rating must be an integer between 1 and 5" });
         }
 
         const cls = await classesCollection.findOne({ _id: new ObjectId(classId) });
@@ -2705,8 +2842,8 @@ app.use(async (req, res, next) => {
           userEmail: req.user.email,
           userName: req.user.name || "PulseForge Athlete",
           userImage: req.user.image || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?q=80&w=200&auto=format&fit=crop",
-          rating: Number(rating),
-          comment: comment.trim(),
+          rating: numericRating,
+          comment: String(comment).trim().slice(0, 1000),
           verifiedBooking: !!booking,
           createdAt: new Date(),
         };
