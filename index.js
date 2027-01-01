@@ -112,6 +112,257 @@ app.use(
     credentials: true,
   })
 );
+// Stripe Pricing & Fulfillment Helpers (Hosted Checkout - Subscription Mode, USD + BDT)
+const getBdtExchangeRate = () => {
+  const parsed = Number(process.env.BDT_EXCHANGE_RATE || 120);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 120;
+};
+
+const isStripeSecretConfigured = () => {
+  const key = process.env.STRIPE_SECRET_KEY || "";
+  return Boolean(key) && !key.includes("Mock") && key.startsWith("sk_");
+};
+
+const getStripePricing = (usdPrice, rawCurrency) => {
+  const currency = String(rawCurrency || "usd").trim().toLowerCase();
+  if (currency !== "usd" && currency !== "bdt") {
+    return null;
+  }
+  const baseUsd = Number(usdPrice);
+  const safeUsd = Number.isFinite(baseUsd) && baseUsd > 0 ? baseUsd : 1;
+  const exchangeRate = getBdtExchangeRate();
+
+  if (currency === "bdt") {
+    const displayAmount = Math.max(70, Math.round(safeUsd * exchangeRate));
+    return {
+      currency: "bdt",
+      displayAmount,
+      unitAmount: displayAmount * 100, // Stripe expects poisha (2 decimals)
+      exchangeRate,
+      interval: "month",
+    };
+  }
+
+  const displayAmount = Math.max(0.5, Number(safeUsd.toFixed(2)));
+  return {
+    currency: "usd",
+    displayAmount,
+    unitAmount: Math.round(displayAmount * 100), // Stripe expects cents
+    exchangeRate,
+    interval: "month",
+  };
+};
+
+const isSafeHttpsImage = (value) => {
+  if (!value || typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return /^https:\/\//i.test(trimmed) && trimmed.length <= 2000;
+};
+
+const getSafeCheckoutOrigin = (req) => {
+  const candidate = req.headers?.origin;
+  if (candidate && typeof candidate === "string") {
+    const normalized = candidate.replace(/\/+$/, "");
+    if (
+      /^http:\/\/(localhost|127\.0\.0\.1):\d+$/i.test(normalized) ||
+      allowedExactOrigins.has(normalized) ||
+      allowedPreviewOriginRegex.test(normalized)
+    ) {
+      return normalized;
+    }
+  }
+  return frontendUrl.replace(/\/+$/, "");
+};
+
+async function fulfillCheckoutSession(session) {
+  await connectDB();
+
+  const classId = session?.metadata?.classId;
+  const userEmail = session?.metadata?.userEmail || session?.customer_email;
+  const userNameFromMeta = session?.metadata?.userName;
+  const currency =
+    String(session?.metadata?.currency || session?.currency || "usd").toLowerCase() === "bdt"
+      ? "bdt"
+      : "usd";
+  const billingInterval = session?.metadata?.billingInterval || "month";
+
+  if (!classId || !ObjectId.isValid(classId) || !userEmail) {
+    throw new Error("Checkout session is missing class or customer metadata");
+  }
+
+  // Check if this session or class subscription already exists
+  const existing = await bookingsCollection.findOne({
+    $or: [{ stripeSessionId: session.id }, { classId, userEmail }],
+  });
+  if (existing) {
+    return { alreadyFulfilled: true, booking: existing };
+  }
+
+  const singleClass = await classesCollection.findOne({
+    _id: new ObjectId(classId),
+  });
+  if (!singleClass) {
+    throw new Error("Referenced class no longer exists");
+  }
+
+  const user = await usersCollection.findOne({ email: userEmail });
+  const pricing = getStripePricing(singleClass.price, currency);
+  const amountFromSession =
+    typeof session.amount_total === "number" && session.amount_total >= 0
+      ? currency === "bdt"
+        ? Math.round(session.amount_total / 100)
+        : Number((session.amount_total / 100).toFixed(2))
+      : pricing?.displayAmount || singleClass.price;
+
+  const subscriptionId =
+    typeof session.subscription === "string"
+      ? session.subscription
+      : session.subscription?.id || null;
+  const customerId =
+    typeof session.customer === "string"
+      ? session.customer
+      : session.customer?.id || null;
+
+  const bookingDoc = {
+    classId,
+    className: singleClass.name,
+    trainerName: singleClass.trainerName,
+    trainerEmail: singleClass.trainerEmail,
+    userEmail,
+    userName: user?.name || userNameFromMeta || "Member",
+    userImage: user?.image || "",
+    price: amountFromSession,
+    baseUsdPrice: singleClass.price,
+    currency,
+    billingMode: "subscription",
+    billingInterval,
+    subscriptionStatus: "active",
+    stripeSessionId: session.id,
+    stripeSubscriptionId: subscriptionId,
+    stripeCustomerId: customerId,
+    schedule: singleClass.schedule,
+    category: singleClass.category,
+    transactionId: subscriptionId || session.payment_intent || session.id,
+    paidAt: new Date(),
+    status: "confirmed",
+  };
+
+  // Atomic upsert keyed by stripeSessionId to avoid duplicate records when webhook & success URL race
+  const upsertResult = await bookingsCollection.findOneAndUpdate(
+    { stripeSessionId: session.id },
+    { $setOnInsert: bookingDoc },
+    { upsert: true, returnDocument: "after", includeResultMetadata: true }
+  );
+
+  const savedBooking = upsertResult?.value || upsertResult;
+  const wasExisting = Boolean(upsertResult?.lastErrorObject?.updatedExisting);
+
+  if (!wasExisting) {
+    await classesCollection.updateOne(
+      { _id: new ObjectId(classId) },
+      { $inc: { bookingCount: 1 } }
+    );
+
+    try {
+      const emailHtml = getBookingConfirmationEmailTemplate({
+        userName: bookingDoc.userName,
+        className: bookingDoc.className,
+        schedule: bookingDoc.schedule || "Upcoming Session",
+        amount: bookingDoc.price,
+        currency: bookingDoc.currency,
+        billingInterval: bookingDoc.billingInterval,
+        bookingId: savedBooking?._id?.toString() || "",
+        trainerName: bookingDoc.trainerName,
+      });
+      sendPulseForgeEmail({
+        to: bookingDoc.userEmail,
+        subject: `Subscription Activated: ${bookingDoc.className}`,
+        html: emailHtml,
+      });
+      await notificationsCollection.insertOne({
+        userEmail: bookingDoc.userEmail,
+        title: "Subscription Confirmed",
+        message: `Your monthly subscription for ${bookingDoc.className} is now active. Official receipt is ready.`,
+        type: "success",
+        read: false,
+        createdAt: new Date(),
+      });
+    } catch (e) {
+      console.error("Subscription email dispatch notice:", e.message);
+    }
+  }
+
+  return { alreadyFulfilled: wasExisting, booking: savedBooking };
+}
+
+// Official Stripe Webhook (MUST receive raw body BEFORE express.json())
+app.post(
+  "/api/stripe/webhook",
+  express.raw({ type: "application/json" }),
+  async (req, res) => {
+    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+    if (!isStripeSecretConfigured() || !webhookSecret) {
+      return res.status(503).json({
+        message: "Stripe webhook secret is not configured on the server yet",
+      });
+    }
+
+    const sig = req.headers["stripe-signature"];
+    if (!sig) {
+      return res.status(400).send("Missing stripe-signature header");
+    }
+
+    const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
+    let event;
+    try {
+      event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
+    } catch (err) {
+      console.error("Stripe webhook signature error:", err.message);
+      return res.status(400).send(`Webhook Error: ${err.message}`);
+    }
+
+    try {
+      await connectDB();
+      if (event.type === "checkout.session.completed") {
+        const session = event.data.object;
+        const isPaid =
+          session.payment_status === "paid" ||
+          session.payment_status === "no_payment_required";
+        if (session.mode === "subscription" && isPaid) {
+          await fulfillCheckoutSession(session);
+        }
+      } else if (event.type === "customer.subscription.deleted") {
+        const subscription = event.data.object;
+        await bookingsCollection.updateMany(
+          { stripeSubscriptionId: subscription.id },
+          { $set: { subscriptionStatus: "canceled", canceledAt: new Date() } }
+        );
+      } else if (event.type === "invoice.payment_failed") {
+        const invoice = event.data.object;
+        if (invoice.subscription) {
+          await bookingsCollection.updateMany(
+            { stripeSubscriptionId: invoice.subscription },
+            { $set: { subscriptionStatus: "past_due", updatedAt: new Date() } }
+          );
+        }
+      } else if (event.type === "invoice.paid") {
+        const invoice = event.data.object;
+        if (invoice.subscription) {
+          await bookingsCollection.updateMany(
+            { stripeSubscriptionId: invoice.subscription },
+            { $set: { subscriptionStatus: "active", updatedAt: new Date() } }
+          );
+        }
+      }
+
+      return res.json({ received: true });
+    } catch (err) {
+      console.error("Stripe webhook handler error:", err.message);
+      return res.status(500).json({ message: "Webhook handler failed" });
+    }
+  }
+);
+
 app.use(express.json({ limit: "2mb" }));
 app.use(express.urlencoded({ extended: true, limit: "2mb" }));
 app.use(cookieParser());
@@ -876,15 +1127,226 @@ app.use(async (req, res, next) => {
       }
     });
 
-    // GET /api/stripe/config - Expose Publishable Key to frontend safely
+    // GET /api/stripe/config - Expose public Stripe configuration safely
     app.get("/api/stripe/config", (req, res) => {
       const publishableKey =
         process.env.STRIPE_PUBLISHABLE_KEY ||
         process.env.PUBLISHABLE_KEY ||
         process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY ||
         "";
-      res.json({ publishableKey });
+      res.json({
+        publishableKey,
+        mode: "subscription",
+        checkoutType: "hosted",
+        supportedCurrencies: ["usd", "bdt"],
+        exchangeRateBdt: getBdtExchangeRate(),
+        isRealStripe: isStripeSecretConfigured(),
+        webhookConfigured: Boolean(process.env.STRIPE_WEBHOOK_SECRET),
+      });
     });
+
+    // POST /api/create-checkout-session - Official Stripe Full Hosted Subscription Checkout (USD + BDT)
+    app.post(
+      "/api/create-checkout-session",
+      verifyToken,
+      checkBlockedUser,
+      async (req, res) => {
+        try {
+          const { classId, currency = "usd" } = req.body || {};
+          if (!classId || typeof classId !== "string" || !ObjectId.isValid(classId)) {
+            return res.status(400).json({ message: "Valid Class ID is required" });
+          }
+
+          const existingBooking = await bookingsCollection.findOne({
+            classId,
+            userEmail: req.user.email,
+          });
+          if (existingBooking) {
+            return res.status(400).json({ message: "You have already subscribed to this class" });
+          }
+
+          const singleClass = await classesCollection.findOne({
+            _id: new ObjectId(classId),
+          });
+          if (!singleClass) {
+            return res.status(404).json({ message: "Class not found" });
+          }
+
+          const pricing = getStripePricing(singleClass.price, currency);
+          if (!pricing) {
+            return res.status(400).json({
+              message: "Unsupported currency. Please choose USD or BDT.",
+            });
+          }
+
+          const baseOrigin = getSafeCheckoutOrigin(req);
+          const successUrl = `${baseOrigin}/payment/success?session_id={CHECKOUT_SESSION_ID}&classId=${encodeURIComponent(classId)}`;
+          const cancelUrl = `${baseOrigin}/payment/cancel?classId=${encodeURIComponent(classId)}`;
+
+          if (isStripeSecretConfigured()) {
+            try {
+              const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
+              const session = await stripe.checkout.sessions.create({
+                mode: "subscription",
+                customer_email: req.user.email,
+                line_items: [
+                  {
+                    price_data: {
+                      currency: pricing.currency,
+                      product_data: {
+                        name: singleClass.name,
+                        description: `PulseForge Monthly Coaching Subscription • Coach ${singleClass.trainerName || "Certified Coach"} • ${singleClass.schedule || "Flexible schedule"}`,
+                        ...(isSafeHttpsImage(singleClass.image) ? { images: [singleClass.image] } : {}),
+                      },
+                      unit_amount: pricing.unitAmount,
+                      recurring: {
+                        interval: "month",
+                      },
+                    },
+                    quantity: 1,
+                  },
+                ],
+                metadata: {
+                  classId: singleClass._id.toString(),
+                  className: singleClass.name,
+                  userEmail: req.user.email,
+                  userName: req.user.name || "Member",
+                  currency: pricing.currency,
+                  displayAmount: String(pricing.displayAmount),
+                  billingInterval: "month",
+                },
+                subscription_data: {
+                  metadata: {
+                    classId: singleClass._id.toString(),
+                    userEmail: req.user.email,
+                    currency: pricing.currency,
+                    billingInterval: "month",
+                  },
+                },
+                allow_promotion_codes: true,
+                billing_address_collection: "auto",
+                success_url: successUrl,
+                cancel_url: cancelUrl,
+              });
+
+              return res.json({
+                url: session.url,
+                sessionId: session.id,
+                currency: pricing.currency,
+                displayAmount: pricing.displayAmount,
+                interval: pricing.interval,
+                mode: "subscription",
+                isRealStripe: true,
+              });
+            } catch (stripeErr) {
+              console.error("Stripe Checkout Session error:", stripeErr.message);
+              return res.status(400).json({
+                message: stripeErr.message || "Stripe Checkout error",
+                error: stripeErr.message,
+              });
+            }
+          }
+
+          // Fallback demo redirect when running locally without a live/test Stripe secret key
+          const demoSessionId = `cs_demo_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+          return res.json({
+            url: `${baseOrigin}/payment/success?session_id=${encodeURIComponent(demoSessionId)}&classId=${encodeURIComponent(classId)}&currency=${pricing.currency}&demo=1`,
+            sessionId: demoSessionId,
+            currency: pricing.currency,
+            displayAmount: pricing.displayAmount,
+            interval: pricing.interval,
+            mode: "subscription",
+            isRealStripe: false,
+            message: "Demo mode active (set STRIPE_SECRET_KEY in backend/.env for Stripe hosted Checkout)",
+          });
+        } catch (err) {
+          console.error("create-checkout-session error:", err);
+          res.status(500).json({ message: "Internal server error creating Stripe Checkout session" });
+        }
+      }
+    );
+
+    // POST /api/stripe/verify-checkout-session - Confirm Hosted Checkout Session & fulfill booking idempotently
+    app.post(
+      "/api/stripe/verify-checkout-session",
+      verifyToken,
+      checkBlockedUser,
+      async (req, res) => {
+        try {
+          const { sessionId, classId: fallbackClassId, currency: fallbackCurrency } = req.body || {};
+          if (!sessionId || typeof sessionId !== "string" || !sessionId.startsWith("cs_")) {
+            return res.status(400).json({ message: "Valid Stripe Checkout session ID is required" });
+          }
+
+          if (!isStripeSecretConfigured()) {
+            // Local demo fallback only when server has no real Stripe secret key
+            if (!sessionId.startsWith("cs_demo_")) {
+              return res.status(400).json({ message: "Invalid demo session ID" });
+            }
+            const result = await fulfillCheckoutSession({
+              id: sessionId,
+              subscription: `sub_demo_${Date.now()}`,
+              customer: `cus_demo_${Date.now()}`,
+              currency: fallbackCurrency || "usd",
+              metadata: {
+                classId: fallbackClassId,
+                userEmail: req.user.email,
+                userName: req.user.name || "Member",
+                currency: fallbackCurrency || "usd",
+                billingInterval: "month",
+              },
+            });
+            return res.json({
+              success: true,
+              alreadyFulfilled: result.alreadyFulfilled,
+              booking: result.booking,
+              demo: true,
+            });
+          }
+
+          const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
+          const session = await stripe.checkout.sessions.retrieve(sessionId, {
+            expand: ["subscription"],
+          });
+
+          const sessionEmail = session.metadata?.userEmail || session.customer_email || "";
+          if (sessionEmail.toLowerCase() !== req.user.email?.toLowerCase()) {
+            return res.status(403).json({
+              message: "This checkout session does not belong to the signed-in account",
+            });
+          }
+
+          if (session.mode !== "subscription") {
+            return res.status(400).json({
+              message: "Unexpected Stripe session mode",
+            });
+          }
+
+          const isPaid =
+            session.payment_status === "paid" ||
+            (session.status === "complete" && session.payment_status === "no_payment_required");
+          if (!isPaid) {
+            return res.status(400).json({
+              message: "Subscription payment has not completed yet",
+              status: session.status,
+              paymentStatus: session.payment_status,
+            });
+          }
+
+          const result = await fulfillCheckoutSession(session);
+          return res.json({
+            success: true,
+            alreadyFulfilled: result.alreadyFulfilled,
+            booking: result.booking,
+          });
+        } catch (err) {
+          console.error("verify-checkout-session error:", err.message);
+          return res.status(400).json({
+            message: err.message || "Could not verify Stripe Checkout session",
+          });
+        }
+      }
+    );
 
     // POST /api/create-payment-intent - Stripe PaymentIntent creation
     app.post(

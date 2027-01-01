@@ -59,31 +59,52 @@ async function sendPulseForgeEmail({ to, subject, html, text }) {
 }
 
 // Email Templates
-function getBookingConfirmationEmailTemplate({ userName, className, schedule, amount, bookingId, trainerName }) {
+function getBookingConfirmationEmailTemplate({
+  userName,
+  className,
+  schedule,
+  amount,
+  currency = "usd",
+  billingInterval = null,
+  bookingId,
+  trainerName,
+}) {
   const safeUser = escapeHtml(userName || "Athlete");
   const safeClass = escapeHtml(className || "Fitness Class");
   const safeTrainer = escapeHtml(trainerName || "Certified Coach");
   const safeSchedule = escapeHtml(schedule || "Upcoming Session");
-  const safeAmount = escapeHtml(amount ?? 0);
+  const normalizedCurrency = String(currency || "usd").toUpperCase() === "BDT" ? "BDT" : "USD";
+  const numericAmount = Number(amount ?? 0);
+  const formattedAmount =
+    normalizedCurrency === "BDT"
+      ? `BDT ${numericAmount.toLocaleString("en-US")}`
+      : `$${numericAmount.toFixed(2)} (USD)`;
+  const safeAmount = escapeHtml(
+    billingInterval ? `${formattedAmount} / ${billingInterval}` : formattedAmount
+  );
   const safeBookingId = escapeHtml(bookingId || "");
   const safeBaseUrl = escapeHtml(getSafeBaseUrl());
+  const planLine = billingInterval
+    ? `<p style="margin: 8px 0; font-size: 14px;"><strong style="color: #cbd5e1;">Plan Type:</strong> <span style="color: #f8fafc;">Recurring ${escapeHtml(billingInterval)}ly Subscription</span></p>`
+    : "";
 
   return `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #0f172a; color: #f8fafc; border-radius: 12px; overflow: hidden; border: 1px solid #334155;">
       <div style="background: linear-gradient(135deg, #f97316 0%, #ea580c 100%); padding: 24px; text-align: center;">
-        <h1 style="margin: 0; color: #ffffff; font-size: 26px; font-weight: bold; letter-spacing: 1px;">⚡ PULSEFORGE</h1>
-        <p style="margin: 6px 0 0; color: #ffedd5; font-size: 14px;">Official Workout Booking Confirmation</p>
+        <h1 style="margin: 0; color: #ffffff; font-size: 26px; font-weight: bold; letter-spacing: 1px;">PULSEFORGE</h1>
+        <p style="margin: 6px 0 0; color: #ffedd5; font-size: 14px;">${billingInterval ? "Official Subscription Confirmation" : "Official Workout Booking Confirmation"}</p>
       </div>
       <div style="padding: 28px;">
         <p style="font-size: 16px; color: #cbd5e1;">Hey <strong style="color: #f8fafc;">${safeUser}</strong>,</p>
-        <p style="font-size: 15px; color: #94a3b8; line-height: 1.6;">Your training session has been successfully booked and paid for. Get ready to push your boundaries!</p>
+        <p style="font-size: 15px; color: #94a3b8; line-height: 1.6;">Your training session ${billingInterval ? "subscription has been activated" : "has been successfully booked"} and paid for. Get ready to push your boundaries!</p>
         
         <div style="background: #1e293b; border-radius: 8px; padding: 20px; margin: 24px 0; border: 1px solid #475569;">
           <h3 style="margin-top: 0; color: #f97316; font-size: 18px; border-bottom: 1px solid #334155; padding-bottom: 8px;">Session Overview</h3>
           <p style="margin: 8px 0; font-size: 14px;"><strong style="color: #cbd5e1;">Class:</strong> <span style="color: #f8fafc;">${safeClass}</span></p>
           <p style="margin: 8px 0; font-size: 14px;"><strong style="color: #cbd5e1;">Trainer:</strong> <span style="color: #f8fafc;">${safeTrainer}</span></p>
           <p style="margin: 8px 0; font-size: 14px;"><strong style="color: #cbd5e1;">Schedule:</strong> <span style="color: #f8fafc;">${safeSchedule}</span></p>
-          <p style="margin: 8px 0; font-size: 14px;"><strong style="color: #cbd5e1;">Amount Paid:</strong> <span style="color: #22c55e; font-weight: bold;">$${safeAmount} (USD)</span></p>
+          ${planLine}
+          <p style="margin: 8px 0; font-size: 14px;"><strong style="color: #cbd5e1;">Amount Paid:</strong> <span style="color: #22c55e; font-weight: bold;">${safeAmount}</span></p>
           <p style="margin: 8px 0; font-size: 12px; color: #64748b;">Booking Reference: #${safeBookingId}</p>
         </div>
 
